@@ -5,11 +5,18 @@ import json
 import math
 import os
 import pathlib
+import sys
 import urllib.request
 import webbrowser
 from datetime import datetime
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, "frozen", False):  # running as a built app
+    import certifi
+    os.environ["SSL_CERT_FILE"] = certifi.where()  # so the download works
+    HERE = os.path.join(os.path.expanduser("~"), "Documents", "AVICALC")
+    os.makedirs(HERE, exist_ok=True)
+else:
+    HERE = os.path.dirname(os.path.abspath(__file__))
 URL = "https://davidmegginson.github.io/ourairports-data/airports.csv"
 FILE = os.path.join(HERE, "airports.csv")
 FLIGHTS = os.path.join(HERE, "flights")
@@ -535,6 +542,7 @@ def main(screen, airports):
             view_old(screen, airports)
 
 
-airport_list = load_airports()
-add_missing_maps()
-curses.wrapper(main, airport_list)
+if __name__ == "__main__":  # only start the terminal version when run directly
+    airport_list = load_airports()
+    add_missing_maps()
+    curses.wrapper(main, airport_list)
