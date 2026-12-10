@@ -56,17 +56,49 @@ def put(screen, row, col, text, style=curses.A_NORMAL):
         screen.addstr(row, col, text[:width - 1 - col], style)
 
 
-def menu(screen, title, options):
+# colours (set up in main)
+def accent():
+    return curses.color_pair(1) | curses.A_BOLD
+
+
+def highlight():
+    return curses.color_pair(3) | curses.A_BOLD
+
+
+def header(screen, title):
+    """The coloured bar across the top of every page."""
+    width = screen.getmaxyx()[1]
+    put(screen, 0, 0, f"  ✈  AVICALC  │  {title}".ljust(width), highlight())
+
+
+def footer(screen, hints):
+    """Key hints along the bottom. hints is a list of (key, meaning)."""
+    row = screen.getmaxyx()[0] - 1
+    col = 2
+    for key, meaning in hints:
+        put(screen, row, col, f" {key} ", curses.A_REVERSE)
+        col += len(key) + 3
+        put(screen, row, col, meaning, curses.A_DIM)
+        col += len(meaning) + 3
+
+
+def menu(screen, title, options, heading="Menu"):
     selected = 0
     top = 0
     while True:
         screen.clear()
-        put(screen, 0, 0, title, curses.A_BOLD)
-        rows = max(1, screen.getmaxyx()[0] - 3)  # how many options fit
+        header(screen, heading)
+        put(screen, 2, 2, title, curses.A_BOLD)
+        height, width = screen.getmaxyx()
+        rows = max(1, height - 6)  # how many options fit
         top = max(min(top, selected), selected - rows + 1)
+        bar = min(max(len(o) for o in options) + 6, max(10, width - 4))
         for line, i in enumerate(range(top, min(top + rows, len(options)))):
-            style = curses.A_REVERSE if i == selected else curses.A_NORMAL
-            put(screen, line + 2, 2, options[i], style)
+            if i == selected:
+                put(screen, line + 4, 2, f" ❯ {options[i]}".ljust(bar), highlight())
+            else:
+                put(screen, line + 4, 2, f"   {options[i]}")
+        footer(screen, [("↑↓", "move"), ("Enter", "select")])
 
         key = screen.getch()
         if key == curses.KEY_UP:
@@ -78,7 +110,8 @@ def menu(screen, title, options):
 
 
 def ask_text(screen, row, question):
-    put(screen, row, 0, question)
+    put(screen, row, 2, "❯ ", accent())
+    put(screen, row, 4, question.strip() + " ", curses.A_BOLD)
     screen.clrtoeol()
     curses.echo()
     curses.curs_set(1)
@@ -98,12 +131,13 @@ def ask_number(screen, row, question):
             pass
 
 
-def ask_place(screen, airports, question):
+def ask_place(screen, airports, question, heading):
     message = ""
     while True:
         screen.clear()
-        put(screen, 1, 0, message)
-        text = ask_text(screen, 0, question + " ")
+        header(screen, heading)
+        put(screen, 4, 4, message or "Type a name, town or 4-letter code", curses.A_DIM)
+        text = ask_text(screen, 2, question)
 
         matches = find(airports, text) if text else []
         if not matches:
@@ -111,21 +145,22 @@ def ask_place(screen, airports, question):
             continue
 
         labels = {f"{c}  {n} ({r})"[:70]: c for c, n, m, r in matches}
-        choice = menu(screen, "Which one?", list(labels) + ["Search again"])
+        choice = menu(screen, "Which one?", list(labels) + ["Search again"], heading)
         if choice != "Search again":
             return labels[choice]
         message = ""
 
 
-def ask_aircraft(screen):
-    choice = menu(screen, "Aircraft:", AIRCRAFT)
+def ask_aircraft(screen, heading):
+    choice = menu(screen, "Which aircraft?", AIRCRAFT, heading)
     if choice != "Other":
         return choice
 
     name = ""
     while not name:
         screen.clear()
-        name = ask_text(screen, 0, "Type the aircraft: ")
+        header(screen, heading)
+        name = ask_text(screen, 2, "Aircraft type:")
     return name
 
 
@@ -199,9 +234,10 @@ MAP_PAGE = """<!DOCTYPE html>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
 <style>
   html, body, #map { height: 100%; margin: 0; }
-  #info { position: absolute; top: 10px; right: 10px; z-index: 1000; background: white;
-          color: black; padding: 10px 14px; border-radius: 8px; font: 14px sans-serif;
-          box-shadow: 0 2px 8px #0005; }
+  #info { position: absolute; top: 16px; right: 16px; z-index: 1000; min-width: 190px;
+          background: #111827ee; color: #f9fafb; padding: 16px 20px; border-radius: 14px;
+          font: 14px/1.8 system-ui, sans-serif; box-shadow: 0 8px 24px #0006; }
+  #info::first-line { font-size: 18px; font-weight: 700; }
 </style>
 </head>
 <body>
@@ -317,7 +353,7 @@ def show_card(screen, filename, data, names):
             arr = data.get("arrival", "????")
 
             box(screen, 0, 0, 17, width, blue)
-            put(screen, 1, 24, "FLIGHT PLAN", bold)
+            put(screen, 1, 1, "✈  FLIGHT PLAN".center(width - 3).ljust(width - 2), highlight())
             divider(2)
 
             put(screen, 3, 3, dep, pink)
@@ -352,7 +388,11 @@ def show_card(screen, filename, data, names):
             put(screen, 15, 3, f"Actual dep: {off or '-'}")
             put(screen, 15, 24, f"Actual arr: {on or '-'}")
             put(screen, 15, 44, f"Flown: {flown}")
-            put(screen, 17, 0, "D = departure time, A = arrival time, M = map, B = back")
+            col = 0
+            for k, meaning in [("D", "dep time"), ("A", "arr time"), ("M", "map"), ("B", "back")]:
+                put(screen, 17, col, f" {k} ", curses.A_REVERSE)
+                put(screen, 17, col + 4, meaning, curses.A_DIM)
+                col += len(meaning) + 7
 
         key = screen.getch()
         if key in (ord("b"), ord("B")):
@@ -364,7 +404,7 @@ def show_card(screen, filename, data, names):
             try:
                 webbrowser.open(pathlib.Path(write_map(filename)).as_uri())
             except (OSError, ValueError, KeyError):
-                put(screen, 18, 0, "Couldn't make the map. Press any key.")
+                put(screen, 18, 2, "Couldn't make the map. Press any key.")
                 screen.getch()
             continue
 
@@ -383,35 +423,57 @@ def show_card(screen, filename, data, names):
 
 # ---------- PAGES ----------
 def create_new(screen, airports):
-    dep = ask_place(screen, airports, "Departure (name or code):")
-    arr = ask_place(screen, airports, "Arrival (name or code):")
-    aircraft = ask_aircraft(screen)
+    dep = ask_place(screen, airports, "Departure:", "New flight  ·  1 of 4")
+    arr = ask_place(screen, airports, "Arrival:", "New flight  ·  2 of 4")
+    aircraft = ask_aircraft(screen, "New flight  ·  3 of 4")
     filename = save_flight(dep, arr, aircraft)
     track, dist = track_and_distance(dep, arr)
 
     screen.clear()
-    put(screen, 0, 0, f"{dep} to {arr}   Track {track:03.0f}T   Distance {dist:.1f} NM")
-    put(screen, 1, 0, f"Aircraft: {aircraft}")
-    ws = ask_number(screen, 2, "Wind speed (kt): ")
-    wd = ask_number(screen, 3, "Wind direction (deg true): ")
-    tas = ask_number(screen, 4, "True airspeed (kt): ")
+    header(screen, "New flight  ·  4 of 4")
+    put(screen, 2, 2, f"{dep} → {arr}", accent())
+    put(screen, 2, 18, f"Track {track:03.0f}°T  ·  {dist:.1f} NM  ·  {aircraft}", curses.A_DIM)
+    ws = ask_number(screen, 4, "Wind speed (kt):")
+    wd = ask_number(screen, 5, "Wind direction (°T):")
+    tas = ask_number(screen, 6, "True airspeed (kt):")
 
     data = {"track": round(track), "distance_nm": round(dist, 1),
             "wind_speed": ws, "wind_direction": wd, "tas": tas}
     result = wind_triangle(track, dist, tas, wd, ws)
     if result is None:
-        put(screen, 6, 0, "Can't fly that track with this wind and airspeed.")
+        put(screen, 8, 2, "Can't fly that track with this wind and airspeed.", accent())
     else:
         heading, gs, minutes = result
         data.update({"heading": round(heading) % 360, "ground_speed": round(gs),
                      "time_min": round(minutes)})
-        put(screen, 6, 0, f"Heading: {data['heading']:03d}T")
-        put(screen, 7, 0, f"Ground speed: {gs:.0f} kt")
-        put(screen, 8, 0, f"Time: {minutes:.0f} min")
+        tiles = [("HEADING", f"{data['heading']:03d}°T"),
+                 ("GROUND SPEED", f"{gs:.0f} kt"),
+                 ("TIME", f"{minutes:.0f} min")]
+        for i, (label, text) in enumerate(tiles):
+            left = 2 + i * 20
+            box(screen, 8, left, 4, 18, curses.color_pair(1))
+            put(screen, 9, left + 1, label.center(16), curses.A_DIM)
+            put(screen, 10, left + 1, text.center(16), curses.color_pair(2) | curses.A_BOLD)
     update_flight(filename, data)
     write_map(filename)
 
-    put(screen, 10, 0, f"Saved as {filename}. Press any key.")
+    put(screen, 13, 2, f"✔ Saved as {filename}", curses.color_pair(4))
+    footer(screen, [("Any key", "continue")])
+    screen.getch()
+
+    answer = menu(screen, "Do you want to view your flight plan now?", ["Yes", "No"], "Flight saved")
+    if answer == "Yes":
+        with open(os.path.join(FLIGHTS, filename)) as f:
+            saved = json.load(f)
+        names = {a[0]: a[1] for a in airports}
+        show_card(screen, filename, saved, names)
+
+
+def message_page(screen, heading, text):
+    screen.clear()
+    header(screen, heading)
+    put(screen, 2, 2, text)
+    footer(screen, [("Any key", "back")])
     screen.getch()
 
 
@@ -422,26 +484,36 @@ def view_old(screen, airports):
         if os.path.isdir(FLIGHTS):
             files = [f for f in os.listdir(FLIGHTS) if f.endswith(".json")]
         if not files:
-            screen.clear()
-            put(screen, 0, 0, "Nothing saved yet. Press any key.")
-            screen.getch()
+            message_page(screen, "View old", "Nothing saved yet.")
             return
 
         # newest first
         files.sort(key=lambda f: os.path.getmtime(os.path.join(FLIGHTS, f)), reverse=True)
-        choice = menu(screen, "Pick a flight:", ["Back"] + [f[:-5] for f in files])
+        labels = {}
+        for filename in files:
+            try:
+                with open(os.path.join(FLIGHTS, filename)) as f:
+                    d = json.load(f)
+                t = d.get("time", "----")
+                label = (f"{d['departure']} → {d['arrival']}   {d.get('date', '-')}  "
+                         f"{t[:2]}:{t[2:]}   {d.get('aircraft', '')}")
+            except (OSError, ValueError, KeyError):
+                label = filename
+            while label in labels:  # two flights that look the same
+                label += " *"
+            labels[label] = filename
+
+        choice = menu(screen, "Pick a flight", list(labels) + ["Back"], "View old")
         if choice == "Back":
             return
 
         try:
-            with open(os.path.join(FLIGHTS, choice + ".json")) as f:
+            with open(os.path.join(FLIGHTS, labels[choice])) as f:
                 data = json.load(f)
-        except (OSError, json.JSONDecodeError):
-            screen.clear()
-            put(screen, 0, 0, "Couldn't read that file. Press any key.")
-            screen.getch()
+        except (OSError, ValueError):
+            message_page(screen, "View old", "Couldn't read that file.")
             continue
-        show_card(screen, choice + ".json", data, names)
+        show_card(screen, labels[choice], data, names)
 
 
 def main(screen, airports):
@@ -450,9 +522,11 @@ def main(screen, airports):
         curses.use_default_colors()
         curses.init_pair(1, curses.COLOR_BLUE, -1)
         curses.init_pair(2, curses.COLOR_MAGENTA, -1)
+        curses.init_pair(3, curses.COLOR_WHITE, curses.COLOR_BLUE)
+        curses.init_pair(4, curses.COLOR_GREEN, -1)
 
     while True:
-        choice = menu(screen, "Main Menu", ["Create New", "View Old", "Quit"])
+        choice = menu(screen, "What would you like to do?", ["Create New", "View Old", "Quit"], "Home")
         if choice == "Quit":
             break
         elif choice == "Create New":
