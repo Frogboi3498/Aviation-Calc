@@ -1,0 +1,73 @@
+name: Build apps
+
+on:
+  push:
+    tags: ["v*"]        # runs when you make a version tag, e.g. v1.1.0
+  workflow_dispatch:     # lets you run it by hand from the Actions tab
+
+permissions:
+  contents: write        # needed to attach files to a release
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install tools
+        run: python -m pip install pyinstaller pywebview certifi pygeomag
+
+      - name: Build Mac app
+        if: runner.os == 'macOS'
+        run: |
+          pyinstaller --name AVICALC --windowed --noconfirm --collect-data pygeomag avicalc_app.py
+          ditto -c -k --keepParent dist/AVICALC.app AVICALC-mac.zip
+
+      - name: Build Windows app
+        if: runner.os == 'Windows'
+        run: |
+          python -m pip install windows-curses
+          pyinstaller --name AVICALC --onefile --windowed --noconfirm --collect-data pygeomag avicalc_app.py
+          Compress-Archive -Path dist/AVICALC.exe -DestinationPath AVICALC-windows.zip
+
+      - name: Build Linux app
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0
+          python -m pip install "pywebview[qt]"
+          pyinstaller --name AVICALC --onefile --windowed --noconfirm --collect-data pygeomag avicalc_app.py
+          tar -czf AVICALC-linux.tar.gz -C dist AVICALC
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: AVICALC-${{ runner.os }}
+          path: AVICALC-*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+
+      - name: Attach apps to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" || gh release create "$TAG" --title "AVICALC $TAG" --generate-notes
+          gh release upload "$TAG" files/* --clobber

@@ -13,7 +13,7 @@ from datetime import datetime
 if getattr(sys, "frozen", False):  # running as a built app
     import certifi
     os.environ["SSL_CERT_FILE"] = certifi.where()  # so the download works
-    HERE = os.path.join(os.path.expanduser("~"), "Documents", "AVICALC")
+    HERE = os.path.join(os.path.expanduser("~"), "Documents", "Aviation Calc")
     os.makedirs(HERE, exist_ok=True)
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))

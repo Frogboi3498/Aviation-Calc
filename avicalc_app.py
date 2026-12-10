@@ -1,10 +1,55 @@
 """AVICALC as a desktop app. Uses the maths and saved flights from AVICALC.py."""
 import json
+import math
 import os
+from datetime import datetime
 
 import webview
+from pygeomag import GeoMag
 
 import AVICALC as core
+
+SETTINGS = os.path.join(core.HERE, "settings.json")
+FORMULAS = ["Wind Correction Angle", "True Heading", "Magnetic Heading", "Ground Speed", "ETI"]
+
+
+def variation_at(points, date_text):
+    """Magnetic variation halfway along the route. East is positive, west is negative."""
+    lat = (points[0][0] + points[1][0]) / 2
+    lon = (points[0][1] + points[1][1]) / 2
+    lon = (lon + 180) % 360 - 180
+    try:
+        when = datetime.strptime(date_text, "%d-%m-%Y")
+    except ValueError:
+        when = datetime.now()
+    year = when.year + (when.timetuple().tm_yday - 1) / 365.25
+    return GeoMag().calculate(glat=lat, glon=lon, alt=0, time=year).d
+
+
+def formula_lines(d, track, dist, var):
+    """Each formula, then the same formula with this flight's numbers in it."""
+    if "wind_speed" not in d:
+        return {}
+    ws, wd, tas = d["wind_speed"], d["wind_direction"], d["tas"]
+    result = core.wind_triangle(track, dist, tas, wd, ws)
+    if not result:
+        return {}
+    heading, gs, minutes = result
+    wca = (heading - track + 180) % 360 - 180
+    var_text = f"{abs(var):.1f}{'E' if var >= 0 else 'W'}"
+    sign = "-" if var >= 0 else "+"  # east is subtracted, west is added
+    return {
+        "Wind Correction Angle": ["WCA = sin-1( WS × sin(WD − TC) ÷ TAS )",
+            f"sin-1( {ws:g} × sin({wd:g} − {track:.1f}) ÷ {tas:g} ) = {wca:+.1f}°"],
+        "True Heading": ["TH = TC + WCA",
+            f"{track:.1f} + ({wca:+.1f}) = {heading:.1f}°T"],
+        "Magnetic Heading": ["MH = TH − east variation  (or + west variation)",
+            f"{heading:.1f} {sign} {var_text} = {(heading - var) % 360:.1f}°M"],
+        "Ground Speed": ["GS = TAS × cos(WCA) − WS × cos(WD − TC)",
+            f"{tas:g} × cos({wca:.1f}) − {ws:g} × cos({wd:g} − {track:.1f}) = {gs:.1f} kt"],
+        "ETI": ["ETI = Distance ÷ GS × 60",
+            f"{dist:.1f} ÷ {gs:.1f} × 60 = {minutes:.1f} min"],
+    }
 
 
 class Api:
@@ -17,6 +62,19 @@ class Api:
     def search(self, text):
         matches = core.find(self._airports, text.strip()) if text.strip() else []
         return [[code, f"{code}  {name} ({region})"] for code, name, town, region in matches]
+
+    def settings(self):
+        """The saved formula choices, or None the first time the app is opened."""
+        try:
+            with open(SETTINGS) as f:
+                chosen = json.load(f)["formulas"]
+        except (OSError, ValueError, KeyError):
+            chosen = None
+        return {"all": FORMULAS, "chosen": chosen}
+
+    def save_formulas(self, chosen):
+        with open(SETTINGS, "w") as f:
+            json.dump({"formulas": [name for name in FORMULAS if name in chosen]}, f)
 
     def aircraft(self):
         return core.AIRCRAFT
@@ -64,6 +122,17 @@ class Api:
         d["names"] = [self._names.get(dep, ""), self._names.get(arr, "")]
         off, on = d.get("actual_departure"), d.get("actual_arrival")
         d["flown"] = core.minutes_between(off, on) if off and on else None
+
+        track, dist = core.track_and_distance(dep, arr)
+        var = variation_at(d["points"], d.get("date", ""))
+        d["variation"] = round(var, 1)
+        if "wind_speed" in d:
+            result = core.wind_triangle(track, dist, d["tas"], d["wind_direction"], d["wind_speed"])
+            if result:
+                d["magnetic_heading"] = round(result[0] - var) % 360
+        chosen = self.settings()["chosen"] or []
+        lines = formula_lines(d, track, dist, var)
+        d["formulas"] = [[name] + lines[name] for name in chosen if name in lines]
         return d
 
     def set_time(self, filename, field, text):
@@ -109,7 +178,11 @@ PAGE = r"""<!DOCTYPE html>
   .tile { flex: 1; border: 1px solid #2743c9; border-radius: 10px; padding: 6px; text-align: center; }
   .tile b { display: block; font-size: 20px; color: #ff7ad9; }
   .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px 16px; margin-bottom: 10px; }
-  #map { flex: 1; min-height: 260px; border-radius: 12px; }
+  #map { flex: 1 0 260px; border-radius: 12px; }
+  .formula { border-left: 3px solid #2743c9; padding: 2px 12px; margin-bottom: 8px; }
+  .formula b { color: #ff7ad9; }
+  .formula div:last-child { color: #7dffb0; }
+  .grid, .tiles, .formula { flex-shrink: 0; }
   #cover { position: fixed; inset: 0; background: #000a; z-index: 2000;
            display: flex; align-items: center; justify-content: center; }
   #box { background: #111a33; border: 1px solid #4a68ff; border-radius: 12px; padding: 20px 26px;
@@ -123,6 +196,7 @@ PAGE = r"""<!DOCTYPE html>
 <main id="main">Loading airports...</main>
 <footer id="foot"></footer>
 <script>
+(() => {   // keeps our names from clashing with pywebview's own
 const main = document.getElementById("main");
 let keys = null;   // what the keyboard does on this page
 let map = null;
@@ -249,9 +323,12 @@ function draw(filename, d) {
   add("div", `${d.names[0]}  to  ${d.names[1]}`, "dim");
 
   const tiles = add("div", undefined, "tiles");
-  for (const [label, value] of [["HEADING", degrees("heading")],
+  const magnetic = d.magnetic_heading === undefined ? "-" : String(d.magnetic_heading).padStart(3, "0") + "°M";
+  const variation = Math.abs(d.variation).toFixed(1) + "°" + (d.variation >= 0 ? "E" : "W");
+  for (const [label, value] of [["TRUE HEADING", degrees("heading")],
+                                ["MAG HEADING", magnetic],
                                 ["GROUND SPEED", show("ground_speed", " kt")],
-                                ["TIME", show("time_min", " min")]]) {
+                                ["ETI", show("time_min", " min")]]) {
     const tile = tiles.appendChild(el("div", label, "tile"));
     tile.appendChild(el("b", value));
   }
@@ -260,10 +337,18 @@ function draw(filename, d) {
   const wind = d.wind_speed === undefined ? "-" : `${degrees("wind_direction")} at ${d.wind_speed} kt`;
   for (const text of [
     "Aircraft: " + show("aircraft"), "Track: " + degrees("track"), "Distance: " + show("distance_nm", " NM"),
+    "Mag variation: " + variation,
     "Wind: " + wind, "TAS: " + show("tas", " kt"), "Created: " + show("date") + " " + show("time"),
     "Actual dep: " + show("actual_departure"), "Actual arr: " + show("actual_arrival"),
     "Flown: " + (d.flown === null ? "-" : d.flown + " min")]) {
     grid.appendChild(el("div", text));
+  }
+
+  for (const [name, formula, working] of d.formulas) {
+    const block = add("div", undefined, "formula");
+    block.appendChild(el("b", name));
+    block.appendChild(el("div", formula));
+    block.appendChild(el("div", working));
   }
 
   const holder = add("div");
@@ -321,17 +406,78 @@ function timeWindow(filename, d, which) {
   input.select();
 }
 
+// A list where Enter or Space ticks items. Gives back the ticked names.
+function tick(names, ticked) {
+  return new Promise(done => {
+    let at = 0;
+    const on = new Set(ticked);
+    const list = main.appendChild(el("div"));
+    const rows = [...names, "Done"].map((name, i) => {
+      const row = list.appendChild(el("div", "", "option"));
+      row.onclick = () => { at = i; toggle(); };
+      return row;
+    });
+    const draw = () => rows.forEach((row, i) => {
+      row.textContent = i === names.length ? "Done" : (on.has(names[i]) ? "[x] " : "[ ] ") + names[i];
+      row.classList.toggle("on", i === at);
+    });
+    const toggle = () => {
+      if (at === names.length) { keys = null; return done([...on]); }
+      on.has(names[at]) ? on.delete(names[at]) : on.add(names[at]);
+      draw();
+    };
+    keys = e => {
+      if (e.key === "Escape") return home();
+      if (e.key === "ArrowUp") at = (at - 1 + rows.length) % rows.length;
+      else if (e.key === "ArrowDown") at = (at + 1) % rows.length;
+      else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); return toggle(); }
+      else return;
+      e.preventDefault();
+      draw();
+    };
+    draw();
+  });
+}
+
+async function chooseFormulas() {
+  page("Formulas", "↑↓ move    Enter or Space tick    Done when finished");
+  const settings = await api.settings();
+  add("div", "Do you want to see the formulas on your flight plans?");
+  let chosen = [];
+  if (await choose(["Yes", "No"]) === 0) {
+    add("div", "Which ones do you want?");
+    chosen = await tick(settings.all, settings.chosen || []);
+  }
+  await api.save_formulas(chosen);
+  home();
+}
+
+async function start() {
+  if ((await api.settings()).chosen === null) chooseFormulas();
+  else home();
+}
+
 async function home() {
   page("Home", "↑↓ move    Enter select");
   add("div", "What would you like to do?");
-  const i = await choose(["Create New", "View Old", "Quit"]);
+  const i = await choose(["Create New", "View Old", "Formulas", "Quit"]);
   if (i === 0) newFlight();
   else if (i === 1) viewOld();
+  else if (i === 2) chooseFormulas();
   else api.quit();
 }
 
-document.addEventListener("keydown", e => { if (keys) keys(e); });
-window.addEventListener("pywebviewready", () => { api = pywebview.api; home(); });
+// Keep the cursor in the box that is waiting for typing.
+function refocus() {
+  const box = document.querySelector("#cover input") ||
+              document.querySelector("#main input:not([disabled])");
+  if (box && document.activeElement !== box) box.focus();
+}
+document.addEventListener("keydown", e => { if (keys) keys(e); else refocus(); });
+document.addEventListener("click", refocus);
+window.addEventListener("focus", refocus);
+window.addEventListener("pywebviewready", () => { api = pywebview.api; start(); });
+})();
 </script>
 </body>
 </html>
