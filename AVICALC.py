@@ -1,5 +1,6 @@
 import csv
 import curses
+import gzip
 import html
 import json
 import math
@@ -20,6 +21,9 @@ else:
 URL = "https://davidmegginson.github.io/ourairports-data/airports.csv"
 FILE = os.path.join(HERE, "airports.csv")
 FLIGHTS = os.path.join(HERE, "flights")
+# the airport list that comes with the app, so no download is needed
+BUNDLED = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))),
+                       "airports.csv.gz")
 
 COORDS = {}
 AIRCRAFT = ["Cessna 152", "Cessna 172", "Piper PA-28", "Diamond DA40", "Jabiru J230", "Other"]
@@ -27,12 +31,16 @@ AIRCRAFT = ["Cessna 152", "Cessna 172", "Piper PA-28", "Diamond DA40", "Jabiru J
 
 # ---------- AIRPORTS ----------
 def load_airports():
-    if not os.path.exists(FILE):
-        print("Downloading airport list...")
-        urllib.request.urlretrieve(URL, FILE)
+    if os.path.exists(BUNDLED):
+        opener, path = gzip.open, BUNDLED
+    else:
+        opener, path = open, FILE
+        if not os.path.exists(FILE):
+            print("Downloading airport list...")
+            urllib.request.urlretrieve(URL, FILE)
 
     airports = []
-    with open(FILE, encoding="utf-8") as f:
+    with opener(path, "rt", encoding="utf-8") as f:
         for row in csv.DictReader(f):
             code = row["icao_code"] or row["gps_code"]
             if row["type"] != "closed" and len(code) == 4 and code.isalpha():
