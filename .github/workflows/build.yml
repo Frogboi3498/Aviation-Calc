@@ -23,19 +23,22 @@ jobs:
           python-version: "3.13"
 
       - name: Install tools
-        run: python -m pip install pyinstaller pywebview certifi pygeomag
+        run: python -m pip install pyinstaller pywebview certifi pygeomag pillow
+
+      - name: Draw the logo
+        run: python make_icon.py
 
       - name: Build Mac app
         if: runner.os == 'macOS'
         run: |
-          pyinstaller --name AVICALC --windowed --noconfirm --collect-data pygeomag avicalc_app.py
+          pyinstaller --name AVICALC --windowed --noconfirm --collect-data pygeomag --icon icon.png avicalc_app.py
           ditto -c -k --keepParent dist/AVICALC.app AVICALC-mac.zip
 
       - name: Build Windows app
         if: runner.os == 'Windows'
         run: |
           python -m pip install windows-curses
-          pyinstaller --name AVICALC --onefile --windowed --noconfirm --collect-data pygeomag avicalc_app.py
+          pyinstaller --name AVICALC --onefile --windowed --noconfirm --collect-data pygeomag --icon icon.png avicalc_app.py
           Compress-Archive -Path dist/AVICALC.exe -DestinationPath AVICALC-windows.zip
 
       - name: Build Linux app
@@ -44,8 +47,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0
           python -m pip install "pywebview[qt]"
-          pyinstaller --name AVICALC --onefile --windowed --noconfirm --collect-data pygeomag avicalc_app.py
-          tar -czf AVICALC-linux.tar.gz -C dist AVICALC
+          pyinstaller --name AVICALC --onefile --windowed --noconfirm --collect-data pygeomag --icon icon.png --add-data icon.png:. avicalc_app.py
+          cp icon.png dist/icon.png
+          cat > dist/install.sh <<'END'
+          #!/bin/sh
+          # Adds AVICALC and its logo to your app menu
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          mkdir -p "$HOME/.local/share/applications"
+          printf '[Desktop Entry]\nType=Application\nName=AVICALC\nExec="%s/AVICALC"\nIcon=%s/icon.png\nTerminal=false\n' "$DIR" "$DIR" > "$HOME/.local/share/applications/avicalc.desktop"
+          echo "AVICALC added to your app menu."
+          END
+          tar -czf AVICALC-linux.tar.gz -C dist AVICALC icon.png install.sh
 
       - uses: actions/upload-artifact@v7
         with:
