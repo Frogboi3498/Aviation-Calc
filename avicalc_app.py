@@ -186,17 +186,29 @@ class Api:
         return [[code, f"{code}  {name} ({region})"] for code, name, town, region in matches]
 
     def settings(self):
-        """The saved formula choices, or None the first time the app is opened."""
-        try:
-            with open(SETTINGS) as f:
-                chosen = json.load(f)["formulas"]
-        except (OSError, ValueError, KeyError):
-            chosen = None
-        return {"all": FORMULAS, "chosen": chosen}
+        """Saved choices. A value is None until the person has picked it."""
+        saved = self._saved()
+        return {"all": FORMULAS, "chosen": saved.get("formulas"), "theme": saved.get("theme")}
 
     def save_formulas(self, chosen):
+        self._save("formulas", [name for name in FORMULAS if name in chosen])
+
+    def save_theme(self, theme):
+        self._save("theme", "gui" if theme == "gui" else "terminal")
+
+    def _saved(self):
+        try:
+            with open(SETTINGS) as f:
+                saved = json.load(f)
+            return saved if isinstance(saved, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save(self, key, value):
+        saved = self._saved()
+        saved[key] = value
         with open(SETTINGS, "w") as f:
-            json.dump({"formulas": [name for name in FORMULAS if name in chosen]}, f)
+            json.dump(saved, f)
 
     def aircraft(self):
         return core.AIRCRAFT
@@ -338,6 +350,44 @@ PAGE = r"""<!DOCTYPE html>
            animation: fly 3.4s linear forwards; }
   @keyframes fill { to { width: 100%; } }
   @keyframes fly { to { left: 110%; top: 10%; } }
+  .gui-only { display: none; }
+  #splash { color: #d7e0f5; }
+
+  /* ---------- clean GUI look ---------- */
+  body.gui { background: #f3f5fb; color: #1c2540;
+             font: 15px/1.6 -apple-system, "Segoe UI", system-ui, sans-serif; }
+  body.gui .gui-only { display: inline-block; }
+  body.gui .prompt { display: none; }
+  body.gui header { background: linear-gradient(90deg, #2743c9, #6a4be8); padding: 14px 24px;
+                    box-shadow: 0 2px 12px #2743c955; }
+  body.gui main { padding: 24px max(24px, calc(50% - 460px)); }
+  body.gui footer { border-color: #dde2f0; color: #66708f; font-size: 13px; }
+  body.gui .dim { color: #66708f; }
+  body.gui .option { background: white; border: 1px solid #dde2f0; border-radius: 12px;
+                     padding: 11px 18px; margin: 5px 0; box-shadow: 0 1px 3px #1c254012; }
+  body.gui .option::before { content: ""; }
+  body.gui .option:hover { border-color: #6a4be8; }
+  body.gui .option.on { background: #2743c9; border-color: #2743c9; color: white; }
+  body.gui .line { margin: 8px 0; font-weight: 600; }
+  body.gui input { background: white; color: #1c2540; border: 1px solid #c3cbe4;
+                   border-radius: 9px; padding: 8px 12px; }
+  body.gui input:focus { border-color: #2743c9; box-shadow: 0 0 0 3px #2743c933; }
+  body.gui .line input { width: 45%; }
+  button { font: 600 14px system-ui, sans-serif; border: 0; border-radius: 9px; padding: 9px 16px;
+           margin: 0 0 0 8px; background: #2743c9; color: white; cursor: pointer; }
+  button.plain { background: #e3e7f5; color: #1c2540; }
+  header button { float: right; margin: -5px 0; background: #ffffff2e; }
+  .toolbar { margin-bottom: 10px; }
+  .toolbar button { margin: 0 8px 0 0; }
+  body.gui .title { color: #2743c9; font-size: 28px; }
+  body.gui .tile { background: white; border: 0; box-shadow: 0 4px 14px #1c254018; padding: 12px; }
+  body.gui .tile b { color: #2743c9; font-size: 24px; }
+  body.gui .formula { background: white; border-radius: 0 10px 10px 0; padding: 10px 16px; }
+  body.gui .formula b { color: #2743c9; }
+  body.gui .formula div:last-child { color: #0a7a45; }
+  body.gui .formula .why { color: #66708f; }
+  body.gui #box { background: white; border: 0; }
+  body.gui #error { color: #c0262d; }
 </style>
 </head>
 <body>
@@ -354,7 +404,7 @@ PAGE = r"""<!DOCTYPE html>
   <div class="dim" id="status">Preparing for departure...</div>
   <div id="bar"><div></div></div>
 </div>
-<header id="head">✈ AVICALC</header>
+<header><span id="head">✈ AVICALC</span><button class="gui-only" id="homeButton">Home</button></header>
 <main id="main"></main>
 <footer id="foot"></footer>
 <script>
@@ -412,16 +462,23 @@ function choose(labels) {
 // A terminal style prompt. Keeps asking until check() accepts the answer.
 function ask(question, check = text => text) {
   return new Promise(done => {
-    const line = add("div", "❯ " + question, "line");
+    const line = add("div", undefined, "line");
+    line.appendChild(el("span", "❯ ", "prompt"));
+    line.appendChild(el("span", question));
     const input = line.appendChild(el("input"));
-    input.onkeydown = e => {
-      e.stopPropagation();
-      if (e.key === "Escape") return home();
-      if (e.key !== "Enter") return;
+    const next = line.appendChild(el("button", "Next", "gui-only"));
+    const submit = () => {
       const value = check(input.value.trim());
       if (value === null || value === "") return input.select();
       input.disabled = true;
+      next.remove();
       done(value);
+    };
+    next.onclick = submit;
+    input.onkeydown = e => {
+      e.stopPropagation();
+      if (e.key === "Escape") return home();
+      if (e.key === "Enter") submit();
     };
     input.focus();
   });
@@ -518,6 +575,17 @@ function draw(filename, d) {
   add("div", `${d.departure} → ${d.arrival}`, "title");
   add("div", `${d.names[0]}  to  ${d.names[1]}`, "dim");
 
+  const bar = add("div", undefined, "toolbar gui-only");
+  for (const [label, key] of [["Departure time", "d"], ["Arrival time", "a"],
+                              ["Explain formulas", "e"], ["Back", "b"]]) {
+    const button = bar.appendChild(el("button", label, key === "b" ? "plain" : ""));
+    button.onclick = event => {
+      event.stopPropagation();
+      button.blur();
+      keys({ key, preventDefault() {} });
+    };
+  }
+
   const tiles = add("div", undefined, "tiles");
   const magnetic = d.magnetic_heading === undefined ? "-" : String(d.magnetic_heading).padStart(3, "0") + "°M";
   const variation = Math.abs(d.variation).toFixed(1) + "°" + (d.variation >= 0 ? "E" : "W");
@@ -605,14 +673,19 @@ function timeWindow(filename, d, which) {
   box.appendChild(el("div", "Enter = save    Esc = cancel", "dim"));
 
   const close = () => { cover.remove(); keys = pageKeys; };
-  input.onkeydown = async e => {
-    e.stopPropagation();
-    if (e.key === "Escape") return close();
-    if (e.key !== "Enter") return;
+  const save = async () => {
     const updated = await api.set_time(filename, "actual_" + which, input.value);
     if (!updated) { error.textContent = "Use 24 hour time, like 0930."; return; }
     cover.remove();
     draw(filename, updated);
+  };
+  const buttons = box.appendChild(el("div", undefined, "gui-only"));
+  buttons.appendChild(el("button", "Save")).onclick = save;
+  buttons.appendChild(el("button", "Cancel", "plain")).onclick = close;
+  input.onkeydown = e => {
+    e.stopPropagation();
+    if (e.key === "Escape") close();
+    else if (e.key === "Enter") save();
   };
   input.focus();
   input.select();
@@ -630,7 +703,8 @@ function tick(names, ticked) {
       return row;
     });
     const draw = () => rows.forEach((row, i) => {
-      row.textContent = i === names.length ? "Done" : (on.has(names[i]) ? "[x] " : "[ ] ") + names[i];
+      row.textContent = i === names.length ? "Done" : (document.body.classList.contains("gui")
+        ? (on.has(names[i]) ? "☑  " : "☐  ") : (on.has(names[i]) ? "[x] " : "[ ] ")) + names[i];
       row.classList.toggle("on", i === at);
     });
     const toggle = () => {
@@ -664,6 +738,18 @@ async function chooseFormulas() {
   home();
 }
 
+function applyTheme(theme) {
+  document.body.classList.toggle("gui", theme === "gui");
+}
+
+async function chooseTheme() {
+  page("Appearance", "↑↓ move    Enter select");
+  add("div", "How should AVICALC look?");
+  const theme = ["terminal", "gui"][await choose(["Terminal style", "Clean GUI"])];
+  applyTheme(theme);
+  await api.save_theme(theme);
+}
+
 async function start() {
   const splash = document.getElementById("splash");
   const [problem] = await Promise.all([api.wait_ready(),
@@ -672,19 +758,23 @@ async function start() {
     document.getElementById("status").textContent = problem;
     return;
   }
+  const saved = await api.settings();
+  applyTheme(saved.theme);
   splash.style.opacity = 0;
   setTimeout(() => splash.remove(), 500);
-  if ((await api.settings()).chosen === null) chooseFormulas();
+  if (!saved.theme) await chooseTheme();
+  if (!saved.chosen) chooseFormulas();
   else home();
 }
 
 async function home() {
   page("Home", "↑↓ move    Enter select");
   add("div", "What would you like to do?");
-  const i = await choose(["Create New", "View Old", "Formulas", "Quit"]);
+  const i = await choose(["Create New", "View Old", "Formulas", "Appearance", "Quit"]);
   if (i === 0) newFlight();
   else if (i === 1) viewOld();
   else if (i === 2) chooseFormulas();
+  else if (i === 3) { await chooseTheme(); home(); }
   else api.quit();
 }
 
@@ -694,6 +784,7 @@ function refocus() {
               document.querySelector("#main input:not([disabled])");
   if (box && document.activeElement !== box) box.focus();
 }
+document.getElementById("homeButton").onclick = () => { if (!document.getElementById("splash")) home(); };
 document.addEventListener("keydown", e => { if (keys) keys(e); else refocus(); });
 document.addEventListener("click", refocus);
 window.addEventListener("focus", refocus);
