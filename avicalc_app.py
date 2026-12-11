@@ -9,8 +9,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.parse
+import urllib.request
 import wave
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import webview
 from pygeomag import GeoMag
@@ -79,6 +81,42 @@ def play_plane_sound():
                 return
     except (OSError, RuntimeError):
         pass
+
+
+# rough heights above sea level for each forecast level
+LEVELS = [["Surface (10 m above ground)", "10m"], ["About 2,500 ft", "925hPa"],
+          ["About 5,000 ft", "850hPa"], ["About 10,000 ft", "700hPa"]]
+
+
+def get_forecast(lat, lon, time_text, level):
+    """Forecast from Open-Meteo. time_text is HHMM local time at the place, or "now"."""
+    wanted = ["temperature_2m", "pressure_msl", "cloud_cover",
+              f"wind_speed_{level}", f"wind_direction_{level}"]
+    query = urllib.parse.urlencode({
+        "latitude": lat, "longitude": lon, "hourly": ",".join(wanted),
+        "wind_speed_unit": "kn", "timezone": "auto", "forecast_days": 3})
+    url = "https://api.open-meteo.com/v1/forecast?" + query
+    with urllib.request.urlopen(url, timeout=10) as response:
+        data = json.load(response)
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    now += timedelta(seconds=data["utc_offset_seconds"])  # local time at departure
+    when = now
+    if time_text != "now":
+        when = now.replace(hour=int(time_text[:2]), minute=int(time_text[2:]))
+        if when < now - timedelta(hours=1):  # already gone, so they mean tomorrow
+            when += timedelta(days=1)
+
+    hour = (when + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:00")  # nearest hour
+    values = data["hourly"]
+    i = values["time"].index(hour)
+    speed, direction = values[f"wind_speed_{level}"][i], values[f"wind_direction_{level}"][i]
+    if speed is None or direction is None:
+        raise ValueError("no wind for that level")
+    return {"for": when.strftime("%d-%m %H:%M"), "level": dict((k, n) for n, k in LEVELS)[level],
+            "wind_speed": round(speed), "wind_direction": round(direction) % 360,
+            "temperature": values["temperature_2m"][i], "qnh": values["pressure_msl"][i],
+            "cloud": values["cloud_cover"][i]}
 
 
 def variation_at(points, date_text):
@@ -163,11 +201,23 @@ class Api:
     def aircraft(self):
         return core.AIRCRAFT
 
-    def create(self, dep, arr, aircraft, ws, wd, tas):
+    def levels(self):
+        return LEVELS
+
+    def forecast(self, dep, time_text, level):
+        try:
+            lat, lon = core.COORDS[dep]
+            return get_forecast(lat, lon, time_text, level)
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            return None  # no internet, or no forecast
+
+    def create(self, dep, arr, aircraft, ws, wd, tas, weather=None):
         filename = core.save_flight(dep, arr, aircraft)
         track, dist = core.track_and_distance(dep, arr)
         data = {"track": round(track), "distance_nm": round(dist, 1),
                 "wind_speed": ws, "wind_direction": wd, "tas": tas}
+        if weather:
+            data["weather"] = weather
         result = core.wind_triangle(track, dist, tas, wd, ws)
         if result:
             heading, gs, minutes = result
@@ -269,6 +319,7 @@ PAGE = r"""<!DOCTYPE html>
   .formula .why { color: #7c89ac; }
   .formula div:last-child { color: #7dffb0; }
   .grid, .tiles, .formula { flex-shrink: 0; }
+  #main > div:not(#map) { flex-shrink: 0; }
   #cover { position: fixed; inset: 0; background: #000a; z-index: 2000;
            display: flex; align-items: center; justify-content: center; }
   #box { background: #111a33; border: 1px solid #4a68ff; border-radius: 12px; padding: 20px 26px;
@@ -378,6 +429,16 @@ function ask(question, check = text => text) {
 
 const number = text => (text !== "" && Number(text) >= 0 && Number(text) < 1000) ? Number(text) : null;
 
+const clock = text => {
+  if (text === "") return "now";
+  const t = text.replace(":", "");
+  return /^([01][0-9]|2[0-3])[0-5][0-9]$/.test(t) ? t : null;
+};
+
+const describe = w => `  Forecast for ${w.for} local, ${w.level}: ` +
+  `wind ${String(w.wind_direction).padStart(3, "0")}°T at ${w.wind_speed} kt, ` +
+  `ground temp ${w.temperature}°C, QNH ${Math.round(w.qnh)}, cloud ${w.cloud}%`;
+
 async function askPlace(question) {
   while (true) {
     const text = await ask(question);
@@ -402,10 +463,33 @@ async function newFlight() {
   if (aircraft === "Other") aircraft = await ask("Aircraft type:");
   else add("div", "  " + aircraft, "dim");
 
-  const ws = await ask("Wind speed (kt):", number);
-  const wd = await ask("Wind direction (°T):", number);
+  let ws, wd, weather = null;
+  add("div", "Where should the wind come from?");
+  if (await choose(["Check the forecast", "Enter my own"]) === 0) {
+    const time = await ask("Departure time, local HHMM (blank = now):", clock);
+    add("div", "Which height?");
+    const levels = await api.levels();
+    const level = levels[await choose(levels.map(l => l[0]))];
+    add("div", "  Checking the weather...", "dim");
+    const found = await api.forecast(dep, time, level[1]);
+    if (!found) {
+      add("div", "  Couldn't get the forecast. Enter your own wind.", "dim");
+    } else {
+      add("div", describe(found), "dim");
+      add("div", "Use this wind?");
+      if (await choose(["Yes, use it", "No, enter my own"]) === 0) {
+        weather = found;
+        ws = found.wind_speed;
+        wd = found.wind_direction;
+      }
+    }
+  }
+  if (ws === undefined) {
+    ws = await ask("Wind speed (kt):", number);
+    wd = await ask("Wind direction (°T):", number);
+  }
   const tas = await ask("True airspeed (kt):", number);
-  const filename = await api.create(dep, arr, aircraft, ws, wd, tas);
+  const filename = await api.create(dep, arr, aircraft, ws, wd, tas, weather);
 
   add("div", "✔ Saved " + filename, "dim");
   add("div", "Do you want to view your flight plan now?");
@@ -454,6 +538,10 @@ function draw(filename, d) {
     "Actual dep: " + show("actual_departure"), "Actual arr: " + show("actual_arrival"),
     "Flown: " + (d.flown === null ? "-" : d.flown + " min")]) {
     grid.appendChild(el("div", text));
+  }
+
+  if (d.weather) {
+    add("div", describe(d.weather).trim() + "  (Open-Meteo.com)", "dim");
   }
 
   for (const [name, formula, working] of d.formulas) {
