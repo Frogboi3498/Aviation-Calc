@@ -1,7 +1,15 @@
 """AVICALC as a desktop app. Uses the maths and saved flights from AVICALC.py."""
+import array
 import json
 import math
 import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import wave
 from datetime import datetime
 
 import webview
@@ -11,6 +19,66 @@ import AVICALC as core
 
 SETTINGS = os.path.join(core.HERE, "settings.json")
 FORMULAS = ["Wind Correction Angle", "True Heading", "Magnetic Heading", "Ground Speed", "ETI"]
+
+EXPLAIN = {
+    "Wind Correction Angle": "How far to point the nose into the wind so you don't drift off track. "
+        "WS is wind speed, WD is where the wind comes from, TC is true course (your track), "
+        "TAS is true airspeed. A plus answer means turn right, a minus answer means turn left.",
+    "True Heading": "The direction to point the nose, measured from true north. "
+        "It is your true course with the wind correction added.",
+    "Magnetic Heading": "The heading measured from magnetic north, which is what your compass shows. "
+        "Remember: east is least (subtract it), west is best (add it).",
+    "Ground Speed": "How fast you move over the ground. A headwind makes it lower than TAS "
+        "and a tailwind makes it higher.",
+    "ETI": "Estimated time interval: how long the leg should take. Distance in NM divided by "
+        "ground speed in knots gives hours, and × 60 turns that into minutes.",
+}
+
+
+def make_plane_sound(path):
+    """Creates a short propeller plane fly-past as a WAV file."""
+    rate, seconds = 22050, 3.5
+    samples = array.array("h")
+    phase = noise = 0.0
+    for i in range(int(rate * seconds)):
+        t = i / rate
+        pitch = 105 - 18 * math.tanh((t - 1.8) * 2.5)  # drops as the plane passes
+        phase += 2 * math.pi * pitch / rate
+        engine = sum(math.sin(k * phase) / k for k in range(1, 9))
+        chop = 0.7 + 0.3 * math.sin(phase * 0.5)
+        noise += 0.08 * (random.uniform(-1, 1) - noise)  # soft wind noise
+        loudness = math.exp(-((t - 1.8) / 1.1) ** 2) * min(1, t * 4, (seconds - t) * 3)
+        value = (engine * chop * 0.4 + noise) * loudness * 0.6
+        samples.append(int(max(-1, min(1, value)) * 32767))
+    if sys.byteorder == "big":
+        samples.byteswap()
+    with wave.open(path, "wb") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(rate)
+        f.writeframes(samples.tobytes())
+
+
+def play_plane_sound():
+    """Plays the sound. If anything goes wrong, the app just stays quiet."""
+    try:
+        path = os.path.join(tempfile.gettempdir(), "avicalc_plane.wav")
+        make_plane_sound(path)
+        if sys.platform == "win32":
+            import winsound
+            winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+            return
+        env = dict(os.environ)
+        if getattr(sys, "frozen", False) and sys.platform.startswith("linux"):
+            env["LD_LIBRARY_PATH"] = env.get("LD_LIBRARY_PATH_ORIG", "")
+        players = ["afplay"] if sys.platform == "darwin" else ["paplay", "pw-play", "aplay"]
+        for player in players:
+            if shutil.which(player):
+                subprocess.Popen([player, path], env=env, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+                return
+    except (OSError, RuntimeError):
+        pass
 
 
 def variation_at(points, date_text):
@@ -39,8 +107,8 @@ def formula_lines(d, track, dist, var):
     var_text = f"{abs(var):.1f}{'E' if var >= 0 else 'W'}"
     sign = "-" if var >= 0 else "+"  # east is subtracted, west is added
     return {
-        "Wind Correction Angle": ["WCA = sin-1( WS × sin(WD − TC) ÷ TAS )",
-            f"sin-1( {ws:g} × sin({wd:g} − {track:.1f}) ÷ {tas:g} ) = {wca:+.1f}°"],
+        "Wind Correction Angle": ["WCA = asin( WS × sin(WD − TC) ÷ TAS )",
+            f"asin( {ws:g} × sin({wd:g} − {track:.1f}) ÷ {tas:g} ) = {wca:+.1f}°"],
         "True Heading": ["TH = TC + WCA",
             f"{track:.1f} + ({wca:+.1f}) = {heading:.1f}°T"],
         "Magnetic Heading": ["MH = TH − east variation  (or + west variation)",
@@ -56,8 +124,24 @@ class Api:
     """The functions the app window can call."""
 
     def __init__(self):
-        self._airports = core.load_airports()
-        self._names = {a[0]: a[1] for a in self._airports}
+        self._airports = []
+        self._names = {}
+        self._error = ""
+        self._ready = threading.Event()
+
+    def _load(self):
+        """Runs behind the splash screen."""
+        play_plane_sound()
+        try:
+            self._airports = core.load_airports()
+            self._names = {a[0]: a[1] for a in self._airports}
+        except Exception as error:  # show any problem in the window
+            self._error = f"Couldn't load the airport list. Check your internet. ({error})"
+        self._ready.set()
+
+    def wait_ready(self):
+        self._ready.wait()
+        return self._error
 
     def search(self, text):
         matches = core.find(self._airports, text.strip()) if text.strip() else []
@@ -133,6 +217,7 @@ class Api:
         chosen = self.settings()["chosen"] or []
         lines = formula_lines(d, track, dist, var)
         d["formulas"] = [[name] + lines[name] for name in chosen if name in lines]
+        d["explain"] = EXPLAIN
         return d
 
     def set_time(self, filename, field, text):
@@ -181,6 +266,7 @@ PAGE = r"""<!DOCTYPE html>
   #map { flex: 1 0 260px; border-radius: 12px; }
   .formula { border-left: 3px solid #2743c9; padding: 2px 12px; margin-bottom: 8px; }
   .formula b { color: #ff7ad9; }
+  .formula .why { color: #7c89ac; }
   .formula div:last-child { color: #7dffb0; }
   .grid, .tiles, .formula { flex-shrink: 0; }
   #cover { position: fixed; inset: 0; background: #000a; z-index: 2000;
@@ -189,17 +275,43 @@ PAGE = r"""<!DOCTYPE html>
          box-shadow: 0 20px 60px #000c; width: 360px; }
   #box input { font-size: 30px; width: 100%; margin: 8px 0; }
   #error { color: #ff8a8a; min-height: 1.6em; }
+  #splash { position: fixed; inset: 0; z-index: 3000; background: #0b1020; display: flex;
+            flex-direction: column; align-items: center; justify-content: center;
+            transition: opacity .5s; overflow: hidden; }
+  #splash svg { width: 150px; height: 150px; }
+  #splash h1 { letter-spacing: 10px; margin: 18px 0 4px; }
+  #bar { width: 260px; height: 6px; background: #222c4a; border-radius: 3px; margin-top: 18px; }
+  #bar div { height: 100%; width: 0; border-radius: 3px; background: #ff7ad9;
+             animation: fill 3.2s ease-in-out forwards; }
+  #flyer { position: absolute; top: 18%; left: -60px; font-size: 42px;
+           animation: fly 3.4s linear forwards; }
+  @keyframes fill { to { width: 100%; } }
+  @keyframes fly { to { left: 110%; top: 10%; } }
 </style>
 </head>
 <body>
+<div id="splash">
+  <div id="flyer">✈</div>
+  <svg viewBox="64 64 896 896">
+    <rect x="64" y="64" width="896" height="896" rx="200" fill="#2743c9"/>
+    <path d="M190 840 Q230 520 470 506" fill="none" stroke="#ff7ad9" stroke-width="34"
+          stroke-linecap="round" stroke-dasharray="1 62"/>
+    <path transform="translate(570 450) rotate(45)" fill="white"
+          d="M0-300 34-270 44-200V-80L300 60V125L44 50 36 190 125 255V300L0 268-125 300V255L-36 190-44 50-300 125V60L-44-80V-200L-34-270Z"/>
+  </svg>
+  <h1>AVICALC</h1>
+  <div class="dim" id="status">Preparing for departure...</div>
+  <div id="bar"><div></div></div>
+</div>
 <header id="head">✈ AVICALC</header>
-<main id="main">Loading airports...</main>
+<main id="main"></main>
 <footer id="foot"></footer>
 <script>
 (() => {   // keeps our names from clashing with pywebview's own
 const main = document.getElementById("main");
 let keys = null;   // what the keyboard does on this page
 let map = null;
+let explaining = false;   // are the formula explanations showing?
 let api;
 
 function el(tag, text, cls) {
@@ -315,7 +427,7 @@ async function showFlight(filename) {
 }
 
 function draw(filename, d) {
-  page("Flight plan", "D = departure time    A = arrival time    B = back");
+  page("Flight plan", "D = departure time    A = arrival time    E = explain formulas    B = back");
   const show = (key, unit = "") => d[key] === undefined ? "-" : d[key] + unit;
   const degrees = key => d[key] === undefined ? "-" : String(d[key]).padStart(3, "0") + "°T";
 
@@ -347,8 +459,13 @@ function draw(filename, d) {
   for (const [name, formula, working] of d.formulas) {
     const block = add("div", undefined, "formula");
     block.appendChild(el("b", name));
+    if (explaining) block.appendChild(el("div", d.explain[name], "why"));
     block.appendChild(el("div", formula));
     block.appendChild(el("div", working));
+  }
+
+  if (explaining && !d.formulas.length) {
+    add("div", "No formulas to explain here. Pick some from Formulas on the main menu.", "dim");
   }
 
   const holder = add("div");
@@ -369,6 +486,13 @@ function draw(filename, d) {
     const key = e.key.toLowerCase();
     if (e.metaKey || e.ctrlKey) return;
     if (key === "b" || key === "escape") return viewOld();
+    if (key === "e") {
+      explaining = !explaining;
+      const scrolled = main.scrollTop;
+      draw(filename, d);
+      main.scrollTop = scrolled;
+      return;
+    }
     if (key !== "d" && key !== "a") return;
     e.preventDefault();   // stops the letter being typed into the box
     timeWindow(filename, d, key === "d" ? "departure" : "arrival");
@@ -453,6 +577,15 @@ async function chooseFormulas() {
 }
 
 async function start() {
+  const splash = document.getElementById("splash");
+  const [problem] = await Promise.all([api.wait_ready(),
+                                       new Promise(done => setTimeout(done, 3200))]);
+  if (problem) {
+    document.getElementById("status").textContent = problem;
+    return;
+  }
+  splash.style.opacity = 0;
+  setTimeout(() => splash.remove(), 500);
   if ((await api.settings()).chosen === null) chooseFormulas();
   else home();
 }
@@ -485,6 +618,12 @@ window.addEventListener("pywebviewready", () => { api = pywebview.api; start(); 
 
 
 if __name__ == "__main__":
-    webview.create_window("AVICALC", html=PAGE, js_api=Api(),
+    api = Api()
+    webview.create_window("AVICALC", html=PAGE, js_api=api, background_color="#0b1020",
                           width=1100, height=780, min_size=(800, 640))
-    webview.start()
+    icon = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))),
+                        "icon.png")
+    if sys.platform.startswith("linux") and os.path.exists(icon):
+        webview.start(api._load, icon=icon)
+    else:
+        webview.start(api._load)
