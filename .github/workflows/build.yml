@@ -31,14 +31,14 @@ jobs:
       - name: Build Mac app
         if: runner.os == 'macOS'
         run: |
-          pyinstaller --name AVICALC --windowed --noconfirm --collect-data pygeomag --icon icon.png avicalc_app.py
+          pyinstaller --name AVICALC --windowed --noconfirm --collect-data pygeomag --icon icon.png --add-data airports.csv.gz:. avicalc_app.py
           ditto -c -k --keepParent dist/AVICALC.app AVICALC-mac.zip
 
       - name: Build Windows app
         if: runner.os == 'Windows'
         run: |
           python -m pip install windows-curses
-          pyinstaller --name AVICALC --onefile --windowed --noconfirm --collect-data pygeomag --icon icon.png avicalc_app.py
+          pyinstaller --name AVICALC --onefile --windowed --noconfirm --collect-data pygeomag --icon icon.png --add-data airports.csv.gz:. avicalc_app.py
           Compress-Archive -Path dist/AVICALC.exe -DestinationPath AVICALC-windows.zip
 
       - name: Build Linux app
@@ -47,7 +47,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0
           python -m pip install "pywebview[qt]"
-          pyinstaller --name AVICALC --onefile --windowed --noconfirm --collect-data pygeomag --icon icon.png --add-data icon.png:. avicalc_app.py
+          pyinstaller --name AVICALC --onefile --windowed --noconfirm --collect-data pygeomag --icon icon.png --add-data airports.csv.gz:. --add-data icon.png:. avicalc_app.py
           cp icon.png dist/icon.png
           cat > dist/install.sh <<'END'
           #!/bin/sh
